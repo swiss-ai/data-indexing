@@ -1036,3 +1036,25 @@ body {
 .adv-apply:hover { background: var(--accent-hover); }
 
 .lang-codes { font-size: 10.5px; color: var(--text-muted); margin-left: 3px; }
+
+/* Language list: Umbrella / Specific tabs */
+.lang-tabs {
+  display: flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  margin: 8px 0 6px;
+}
+.lang-tab {
+  flex: 1;
+  font-size: 12px;
+  padding: 5px 4px;
+  color: var(--text-muted);
+  background: var(--bg);
+  border: none;
+  cursor: pointer;
+  font-family: var(--font);
+}
+.lang-tab + .lang-tab { border-left: 1px solid var(--border); }
+.lang-tab.active { background: var(--accent); color: #fff; font-weight: 600; }
+.lang-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

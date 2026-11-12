@@ -1,9 +1,11 @@
 /* Apertus Data Search — frontend */
 
-/* ─── Language name map ───────────────────────────────────────────
-   ISO 639-1 + 639-2/T + 639-2/B names, in lang_names.json. The server reads the same
-   file to expand a language filter to every code with the same name (en + eng, …). */
+/* ─── Language data ───────────────────────────────────────────────
+   lang_names.json: display names (ISO 639-1 + 639-2/T + 639-2/B).
+   lang_iso.json: ISO 639-3 aliases and macrolanguage members, shared with the server
+   (built by ../build_lang_iso.py). */
 let LANG_NAMES = {};
+let LANG_ISO = { alias_of: {}, aliases: {}, members: {}, macro_names: {} };
 
 function normLang(code) {
   // Strip script suffix: fra_Latn → fra, zh_Hans → zh
@@ -90,7 +92,7 @@ const S = {
   showAllL:    false,
   loading:     false,
   collapsedDS: new Set(["web","multi","math","code","curated-multi","curated-en","post"]),
-  collapsedLangs: true,
+  langView:    null,   // null (closed) | "umbrella" | "specific"
   openPanel:   null,   // "about" | "people" | null
   panelLoaded: {},     // panel id → true once content injected
 };
@@ -110,10 +112,11 @@ async function init() {
 
 async function loadLangNames() {
   try {
-    const r = await fetch("lang_names.json");
-    LANG_NAMES = await r.json();
+    const [n, i] = await Promise.all([fetch("lang_names.json"), fetch("lang_iso.json")]);
+    LANG_NAMES = await n.json();
+    LANG_ISO = await i.json();
   } catch (e) {
-    console.warn("Language names unavailable, showing codes:", e);
+    console.warn("Language tables unavailable, showing codes:", e);
   }
 }
 
@@ -424,6 +427,9 @@ async function runSearch() {
   if (S.exactTotal)  p.set("exact_total", "true");
   S.selDS.forEach   (d => p.append("datasets",  d));
   S.selLangs.forEach(l => p.append("languages", l));
+  // The sidebar already resolves languages to exact codes (Umbrella vs Specific), so the
+  // server must not widen them again.
+  if (S.selLangs.size) p.set("exact_languages", "true");
   if (S.dateFrom)    p.set("date_from", S.dateFrom);
   if (S.dateTo)      p.set("date_to",   S.dateTo);
   if (S.inclNoLang)  p.set("include_no_lang", "true");
@@ -668,17 +674,26 @@ function renderDatasets() {
   }).join("");
 }
 
+const LANG_VIEW_HELP = {
+  umbrella: "One entry per language. A macrolanguage includes all its varieties: Chinese = Mandarin + Cantonese + Wu + …",
+  specific: "Individual languages as labelled in the index. Codes of the same language are merged (en + eng).",
+};
+
 function renderLangs() {
   const langSearchEl = $("lang-search");
-  if (S.collapsedLangs) {
+  $("lang-tabs").innerHTML =
+    `<div class="lang-tabs" role="tablist">${["umbrella", "specific"].map(v =>
+      `<button class="lang-tab${S.langView === v ? " active" : ""}" role="tab" aria-selected="${S.langView === v}"
+        onclick="setLangView('${v}')">${v === "umbrella" ? "Umbrella" : "Specific"}</button>`).join("")}</div>` +
+    (S.langView ? `<div class="null-note">${LANG_VIEW_HELP[S.langView]}</div>` : "");
+  if (!S.langView) {
     langSearchEl.style.display = "none";
-    $("language-filters").innerHTML =
-      `<button class="section-toggle-btn" onclick="toggleLangsSection()">▸ Show languages</button>`;
+    $("language-filters").innerHTML = "";
     return;
   }
   langSearchEl.style.display = "";
 
-  const all = langGroups();
+  const all = langGroups(S.langView);
   const q   = S.langQ;
   const filtered = q
     ? all.filter(g => g.label.toLowerCase().includes(q) || g.codes.some(c => c.toLowerCase().includes(q)))
@@ -686,14 +701,15 @@ function renderLangs() {
   const shown = S.showAllL ? filtered : filtered.slice(0, 25);
 
   $("language-filters").innerHTML =
-    `<button class="section-toggle-btn" onclick="toggleLangsSection()">▾ Hide languages</button>` +
     shown.map(g => {
       const i = all.indexOf(g);
       const on = g.codes.every(c => S.selLangs.has(c));
+      const note = [g.codes.length > 1 ? g.codes.join(", ") : "", g.umbrellaLabelled ? "umbrella label" : ""]
+        .filter(Boolean).join(" · ");
       return `
       <div class="filter-item" onclick="toggleLangGroup(${i})" title="${esc(g.codes.join(", "))}">
         <input type="checkbox" id="lk-${i}" ${on ? "checked" : ""} onclick="event.stopPropagation();toggleLangGroup(${i})">
-        <label for="lk-${i}">${esc(g.label)}${g.codes.length > 1 ? ` <span class="lang-codes">${esc(g.codes.join(", "))}</span>` : ""}</label>
+        <label for="lk-${i}">${esc(g.label)}${note ? ` <span class="lang-codes">${esc(note)}</span>` : ""}</label>
         <span class="filter-count">${fmt(g.count)}</span>
       </div>`;
     }).join("") +
@@ -702,26 +718,58 @@ function renderLangs() {
       : "");
 }
 
-// The index mixes ISO 639-1 and 639-3 codes for the same language (English is `en` in
-// the English web data and `eng` in FineWeb-2/Wikipedia), so the list merges codes that
-// share a display name: one checkbox selects all of them, with their summed count.
-// Distinct varieties keep their own names (Standard vs Egyptian Arabic) and stay separate.
-function langGroups() {
-  if (S._langGroupsFor === S.aggs) return S._langGroups;
-  const byLabel = new Map();
+function setLangView(view) {
+  S.langView = S.langView === view ? null : view;
+  S.showAllL = false;
+  renderLangs();
+}
+
+// The index labels languages inconsistently: ISO 639-1 in the English web data (`en`),
+// ISO 639-3 elsewhere (`eng`), and individual languages rather than their macrolanguage
+// (`cmn`, `yue`, never `zh`). lang_iso.json (the SIL ISO 639-3 tables, shared with the
+// server) resolves that:
+//   specific: one entry per ISO 639-3 language, merging its codes (en + eng);
+//   umbrella: one entry per macrolanguage with all its member languages (Chinese =
+//             cmn + yue + wuu + …), and every other language on its own.
+// Documents labelled only with a macrolanguage code (Estonian `et`, beside Standard
+// Estonian `ekk`) are their own entry under Specific, marked "umbrella label".
+function iso3Of(code) {
+  const base = normLang(code);
+  return LANG_ISO.alias_of[base] || base;
+}
+
+function memberOf() {
+  if (!S._memberOf) {
+    S._memberOf = {};
+    Object.entries(LANG_ISO.members).forEach(([m, list]) => list.forEach(c => { S._memberOf[c] = m; }));
+  }
+  return S._memberOf;
+}
+
+function langGroups(view) {
+  if (S._langGroupsFor !== S.aggs) { S._langGroups = {}; S._langGroupsFor = S.aggs; }
+  if (S._langGroups[view]) return S._langGroups[view];
+  const byKey = new Map();
   (S.aggs?.languages || []).forEach(l => {
-    const label = langLabel(l.key);
-    const g = byLabel.get(label) || { label, codes: [], count: 0 };
+    const iso3 = iso3Of(l.key);
+    const isMacro = iso3 in LANG_ISO.members;
+    const key = view === "umbrella" ? (memberOf()[iso3] || iso3) : iso3;
+    let g = byKey.get(key);
+    if (!g) {
+      const label = key in LANG_ISO.members
+        ? (LANG_NAMES[key] || LANG_ISO.macro_names[key] || key)
+        : langLabel(l.key);
+      g = { label, codes: [], count: 0, umbrellaLabelled: view === "specific" && isMacro };
+      byKey.set(key, g);
+    }
     g.codes.push(l.key); g.count += l.count;
-    byLabel.set(label, g);
   });
-  S._langGroups = [...byLabel.values()].sort((a, b) => b.count - a.count);
-  S._langGroupsFor = S.aggs;
-  return S._langGroups;
+  S._langGroups[view] = [...byKey.values()].sort((a, b) => b.count - a.count);
+  return S._langGroups[view];
 }
 
 function toggleLangGroup(i) {
-  const g = langGroups()[i];
+  const g = langGroups(S.langView || "specific")[i];
   if (!g) return;
   const on = g.codes.every(c => S.selLangs.has(c));
   g.codes.forEach(c => on ? S.selLangs.delete(c) : S.selLangs.add(c));
@@ -731,8 +779,8 @@ function toggleLangGroup(i) {
 
 function updateBadges() {
   const db = $("badge-datasets"); db.hidden = !S.selDS.size;    db.textContent = S.selDS.size;
-  // Count languages, not codes: English is two codes but one choice.
-  const nLangs = langGroups().filter(g => g.codes.some(c => S.selLangs.has(c))).length;
+  // Count languages, not codes: English is two codes, Chinese several, but each one choice.
+  const nLangs = langGroups("umbrella").filter(g => g.codes.some(c => S.selLangs.has(c))).length;
   const lb = $("badge-langs");    lb.hidden = !nLangs;          lb.textContent = nLangs;
 }
 
@@ -745,11 +793,6 @@ function toggleDS(name) {
 function toggleDSGroup(gid) {
   S.collapsedDS.has(gid) ? S.collapsedDS.delete(gid) : S.collapsedDS.add(gid);
   renderDatasets();
-}
-
-function toggleLangsSection() {
-  S.collapsedLangs = !S.collapsedLangs;
-  renderLangs();
 }
 
 function resetFilters() {
@@ -832,6 +875,6 @@ window.gotoPage         = gotoPage;
 window.S                = S;
 window.renderLangs      = renderLangs;
 window.toggleDSGroup    = toggleDSGroup;
-window.toggleLangsSection = toggleLangsSection;
+window.setLangView       = setLangView;
 
 init();

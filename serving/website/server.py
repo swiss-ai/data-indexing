@@ -119,38 +119,45 @@ def phrase_clause(p: str, slop: int) -> dict:
 
 
 # ── Language codes ────────────────────────────────────────────────────────────
-# The index mixes ISO 639-1 and 639-3 for the same language: English is `en` in the
-# English web data (3.1B docs) and `eng` in FineWeb-2/Wikipedia (8.9M), and likewise for
-# German, French, Spanish, ... A filter on one code would silently miss the rest, so each
-# requested code is expanded to every code with the same display name. The names come
-# from static/lang_names.json, the same table the web UI groups its language list by, so
-# the API and the UI agree. Distinct varieties keep their own names (Standard Arabic
-# `arb` vs Egyptian Arabic `arz`) and are not merged. exact_languages=true turns this off.
-LANG_NAMES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "lang_names.json")
+# The index labels languages inconsistently: ISO 639-1 in the English web data (`en`,
+# 3.1B docs), ISO 639-3 elsewhere (`eng`), and individual languages, never their
+# macrolanguage (Mandarin `cmn`, Cantonese `yue`, but no `zh`). A requested code is
+# therefore resolved with the ISO 639-3 tables (static/lang_iso.json, built by
+# build_lang_iso.py from the SIL tables in iso639/), shared with the web UI:
+#   - a specific language matches all of its codes, and only itself:
+#       eng -> eng, en;  cmn -> cmn;  arb -> arb
+#   - an umbrella code (macrolanguage) matches itself and every member language:
+#       zh -> zho, zh, chi, cmn, yue, wuu, lzh, ...;  ar -> ara, ar, arb, arz, ary, ...
+# Codes the tables do not know pass through unchanged. exact_languages=true turns all of
+# this off.
+LANG_ISO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "lang_iso.json")
 
 
-def _load_lang_codes_by_name() -> dict:
+def _load_lang_iso() -> dict:
     try:
-        with open(LANG_NAMES_FILE, encoding="utf-8") as f:
-            names = json.load(f)
+        with open(LANG_ISO_FILE, encoding="utf-8") as f:
+            return json.load(f)
     except (OSError, ValueError) as e:
-        log.warning("language names unavailable (%s); language filters are not expanded", e)
-        return {}
-    by_name: dict = {}
-    for code, name in names.items():
-        by_name.setdefault(name, []).append(code)
-    return {code: by_name[name] for code, name in names.items()}
+        log.warning("ISO 639 tables unavailable (%s); language filters are not expanded", e)
+        return {"alias_of": {}, "aliases": {}, "members": {}}
 
 
-LANG_CODES_SAME_NAME = _load_lang_codes_by_name()
+LANG_ISO = _load_lang_iso()
+
+
+def _all_codes(iso3: str) -> List[str]:
+    return [iso3] + LANG_ISO["aliases"].get(iso3, [])
 
 
 def expand_languages(codes: List[str]) -> List[str]:
-    """Every code with the same name as each requested one; unknown codes pass through.
-    Script suffixes are matched like the UI does (fra_Latn -> fra)."""
     out: List[str] = []
     for code in codes:
-        for c in [code] + LANG_CODES_SAME_NAME.get(code, LANG_CODES_SAME_NAME.get(code.split("_")[0], [])):
+        base = code.split("_")[0]  # fra_Latn -> fra, as the UI does
+        iso3 = LANG_ISO["alias_of"].get(base, base)
+        found = [code] + _all_codes(iso3)
+        for member in LANG_ISO["members"].get(iso3, []):
+            found += _all_codes(member)
+        for c in found:
             if c not in out:
                 out.append(c)
     return out
