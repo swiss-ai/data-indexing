@@ -2,6 +2,7 @@
 """Apertus Data Search — FastAPI proxy for the ES pretraining index."""
 
 import html
+import json
 import logging
 import os
 import re
@@ -115,6 +116,44 @@ def text_clause(q: str, mode: str, slop: int) -> dict:
 
 def phrase_clause(p: str, slop: int) -> dict:
     return {"match_phrase": {"text": {"query": p, "slop": slop}}}
+
+
+# ── Language codes ────────────────────────────────────────────────────────────
+# The index mixes ISO 639-1 and 639-3 for the same language: English is `en` in the
+# English web data (3.1B docs) and `eng` in FineWeb-2/Wikipedia (8.9M), and likewise for
+# German, French, Spanish, ... A filter on one code would silently miss the rest, so each
+# requested code is expanded to every code with the same display name. The names come
+# from static/lang_names.json, the same table the web UI groups its language list by, so
+# the API and the UI agree. Distinct varieties keep their own names (Standard Arabic
+# `arb` vs Egyptian Arabic `arz`) and are not merged. exact_languages=true turns this off.
+LANG_NAMES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "lang_names.json")
+
+
+def _load_lang_codes_by_name() -> dict:
+    try:
+        with open(LANG_NAMES_FILE, encoding="utf-8") as f:
+            names = json.load(f)
+    except (OSError, ValueError) as e:
+        log.warning("language names unavailable (%s); language filters are not expanded", e)
+        return {}
+    by_name: dict = {}
+    for code, name in names.items():
+        by_name.setdefault(name, []).append(code)
+    return {code: by_name[name] for code, name in names.items()}
+
+
+LANG_CODES_SAME_NAME = _load_lang_codes_by_name()
+
+
+def expand_languages(codes: List[str]) -> List[str]:
+    """Every code with the same name as each requested one; unknown codes pass through.
+    Script suffixes are matched like the UI does (fra_Latn -> fra)."""
+    out: List[str] = []
+    for code in codes:
+        for c in [code] + LANG_CODES_SAME_NAME.get(code, LANG_CODES_SAME_NAME.get(code.split("_")[0], [])):
+            if c not in out:
+                out.append(c)
+    return out
 
 
 def build_filters(datasets, languages, date_from, date_to, include_no_lang, include_no_date) -> list:
@@ -256,6 +295,8 @@ def search(
     exact_total: bool = False,
     datasets: List[str] = QParam(default=[]),
     languages: List[str] = QParam(default=[]),
+    # Filter on exactly these codes instead of every code with the same language name.
+    exact_languages: bool = False,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     include_no_lang: bool = False,
@@ -267,6 +308,7 @@ def search(
 ):
     q = q.strip()
     must, should, must_not = _clean(must), _clean(should), _clean(must_not)
+    languages = _clean(languages) if exact_languages else expand_languages(_clean(languages))
     filters = build_filters(datasets, languages, date_from, date_to, include_no_lang, include_no_date)
     query = build_query(q, mode, slop, must, should, must_not, filters)
     # The original mode and no extras keeps the original client, so the UI is unaffected.
@@ -325,6 +367,8 @@ def search(
         "total": total["value"],
         # "eq": exact. "gte": at least `total` (Elasticsearch stopped counting at 10,000).
         "total_relation": total.get("relation", "eq"),
+        # The language codes actually filtered on, after expansion.
+        "languages": languages,
         "page": page,
         "size": size,
         "hits": hits,
@@ -341,6 +385,8 @@ def count(
     must_not: List[str] = QParam(default=[]),
     datasets: List[str] = QParam(default=[]),
     languages: List[str] = QParam(default=[]),
+    # Filter on exactly these codes instead of every code with the same language name.
+    exact_languages: bool = False,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     include_no_lang: bool = False,
@@ -350,13 +396,14 @@ def count(
     parameters as /api/search."""
     q = q.strip()
     must, should, must_not = _clean(must), _clean(should), _clean(must_not)
+    languages = _clean(languages) if exact_languages else expand_languages(_clean(languages))
     filters = build_filters(datasets, languages, date_from, date_to, include_no_lang, include_no_date)
     query = build_query(q, mode, slop, must, should, must_not, filters)
     try:
         res = es_heavy_client().count(index=ES_INDEX, body={"query": query})
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-    return {"count": res["count"], "exact": True}
+    return {"count": res["count"], "exact": True, "languages": languages}
 
 
 @app.get("/api/similar/{doc_id}")

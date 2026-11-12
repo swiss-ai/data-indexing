@@ -140,8 +140,8 @@ key as `X-API-Key: aps_...` or `Authorization: Bearer aps_...`.
 | Endpoint | Returns |
 |---|---|
 | `GET /api/health` | cluster status, document count |
-| `GET /api/search` | `total`, `total_relation`, `hits[]` (`id`, `score`, `datasets`, `language`, `date`, `source_count`, `sources`, `text`, `snippet`) |
-| `GET /api/count` | `{"count": N, "exact": true}`, the exact number of matches, without ranking |
+| `GET /api/search` | `total`, `total_relation`, `languages` (codes filtered on), `hits[]` (`id`, `score`, `datasets`, `language`, `date`, `source_count`, `sources`, `text`, `snippet`) |
+| `GET /api/count` | `{"count": N, "exact": true, "languages": [...]}`, the exact number of matches, without ranking |
 | `GET /api/aggregations` | document counts per dataset and language over the whole index |
 
 Query parameters, shared by `/api/search` and `/api/count`:
@@ -152,7 +152,8 @@ Query parameters, shared by `/api/search` and `/api/count`:
 | `mode` | `all` (default: every word, any order), `any` (at least one word), `phrase` (the words in order) |
 | `slop` | `phrase` mode and the boolean phrases: how many positions the words may move (default 0 = exact) |
 | `must`, `should`, `must_not` | repeatable phrases: all `must`, at least one `should`, no `must_not` (combined with `q`) |
-| `datasets`, `languages` | repeatable filters |
+| `datasets`, `languages` | repeatable filters. A language code is expanded to every code with the same name, because the index mixes ISO 639-1 and 639-3: `languages=eng` filters on `eng` + `en`, which is the 3.1B-document English web data. Distinct varieties are not merged (`arb` ≠ `arz`; `cmn` ≠ `zh`). The response's `languages` lists the codes used |
+| `exact_languages` | `true`: filter on exactly the given codes, without expansion |
 | `date_from`, `date_to`, `include_no_lang`, `include_no_date` | other filters |
 
 Search only: `page`, `size` (≤ 100) and `exact_total`. By default the total stops counting at
