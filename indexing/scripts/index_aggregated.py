@@ -37,50 +37,16 @@ from typing import Dict, List, Optional
 
 import pyarrow.parquet as pq
 from elasticsearch import Elasticsearch
-from elasticsearch import helpers
 
 
 # ============================================================
-# Scripted update for duplicate-document merging (pass 2)
+# Bulk logic (classification, retries, update script) lives in es_bulk.py,
+# shared with index_raw.py.
 # ============================================================
 
-_UPDATE_SCRIPT = (
-    "if(ctx._source.sources==null){ctx._source.sources=new ArrayList();}"
-    "for(def ns:params.new_sources){"
-    "  boolean dup=false;"
-    "  for(def es:ctx._source.sources){"
-    "    if(es.dataset==ns.dataset&&es.id==ns.id){dup=true;break;}"
-    "  }"
-    "  if(!dup){ctx._source.sources.add(ns);ctx._source.source_count+=1;}"
-    "}"
-    "if(ctx._source.language==null){ctx._source.language=new ArrayList();}"
-    "for(def l:params.new_langs){if(!ctx._source.language.contains(l)){ctx._source.language.add(l);}}"
-    "if(ctx._source.date==null){ctx._source.date=new ArrayList();}"
-    "for(def d:params.new_dates){if(!ctx._source.date.contains(d)){ctx._source.date.add(d);}}"
-    "if(ctx._source.datasets==null){ctx._source.datasets=new ArrayList();}"
-    "for(def ds:params.new_datasets){if(!ctx._source.datasets.contains(ds)){ctx._source.datasets.add(ds);}}"
-)
-
-
-def _update_action(sha256: str, index_name: str,
-                   new_sources: list, new_langs: list,
-                   new_dates: list, new_datasets: list) -> dict:
-    return {
-        "_op_type":          "update",
-        "_index":            index_name,
-        "_id":               sha256,
-        "retry_on_conflict": 5,
-        "script": {
-            "source": _UPDATE_SCRIPT,
-            "lang":   "painless",
-            "params": {
-                "new_sources":  new_sources,
-                "new_langs":    [l for l in new_langs if l],
-                "new_dates":    [d for d in new_dates if d],
-                "new_datasets": new_datasets,
-            },
-        },
-    }
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from es_bulk import BulkResult, retry_rounds, run_bulk  # noqa: E402
+from es_bulk import update_action as _update_action  # noqa: E402
 
 
 def _iter_retry_create(files: List[Path], index_name: str,
@@ -147,6 +113,7 @@ def _iter_retry_create(files: List[Path], index_name: str,
                     }
         except Exception as e:
             logger.error(f"Error in retry-create read of {fp}: {e}")
+            raise
 
 
 def _iter_conflict_updates(files: List[Path], index_name: str,
@@ -202,6 +169,7 @@ def _iter_conflict_updates(files: List[Path], index_name: str,
                     yield _update_action(sha256, index_name, sources, language, date, datasets)
         except Exception as e:
             logger.error(f"Error in conflict-update read of {fp}: {e}")
+            raise
 
 
 # ============================================================
@@ -362,9 +330,17 @@ def _parse_file(file_path: Path, index_name: str, op_type: str,
                 break
 
     except Exception as e:
-        logging.getLogger(__name__).error(f"Error parsing {file_path}: {e}")
+        logging.getLogger(__name__).error(f"Error parsing {file_path}: {e!r}")
+        raise _PartialFile(count, f"{file_path}: {e!r}") from e
 
     return count
+
+
+class _PartialFile(Exception):
+    """A file failed part-way; carries the number of documents already queued."""
+    def __init__(self, count: int, msg: str):
+        super().__init__(msg)
+        self.count = count
 
 
 def parse_worker(file_list: List[Path], index_name: str, op_type: str,
@@ -372,13 +348,17 @@ def parse_worker(file_list: List[Path], index_name: str, op_type: str,
                  chunk_size: int, result_queue: multiprocessing.Queue,
                  max_docs: Optional[int] = None,
                  dataset_name: Optional[str] = None) -> None:
-    total = 0
+    total, errors = 0, []
     for fp in file_list:
         remaining = None if max_docs is None else max(0, max_docs - total)
         if remaining == 0:
             break
-        total += _parse_file(fp, index_name, op_type, doc_queue, chunk_size, remaining, dataset_name)
-    result_queue.put(total)
+        try:
+            total += _parse_file(fp, index_name, op_type, doc_queue, chunk_size, remaining, dataset_name)
+        except _PartialFile as e:
+            total += e.count
+            errors.append(str(e))
+    result_queue.put({"parsed": total, "errors": errors})
 
 
 # ============================================================
@@ -391,72 +371,54 @@ def es_consumer(doc_queue: multiprocessing.Queue, es: Elasticsearch,
                 stats: Dict, stop_event: threading.Event,
                 update_duplicates: bool = True,
                 expected: int = 0) -> None:
+    """Pass 1: send every create action; classify each result with es_bulk
+    (created / conflict / retry / failed). Fills stats at the end; a crash of
+    the bulk loop is recorded in stats["consumer_error"] and fails the run."""
     logger = logging.getLogger(__name__)
     log_every = 1_000_000
-    next_log = log_every
+    next_log = [log_every]
     t_start = time.time()
+    res = BulkResult()
 
     def _gen():
-        while not (stop_event.is_set() and doc_queue.empty()):
+        while True:
             try:
                 batch = doc_queue.get(timeout=1.0)
-                yield from batch
-            except Exception:
+            except queue.Empty:
+                if stop_event.is_set():  # all parse workers have exited
+                    return
                 continue
+            yield from batch
 
+    def _progress(r: BulkResult):
+        if r.processed >= next_log[0]:
+            elapsed = time.time() - t_start
+            rate = r.processed / elapsed if elapsed > 0 else 0
+            pct = f"{100 * r.processed / expected:.1f}%" if expected > 0 else "?%"
+            eta = f"  ETA {int((expected - r.processed) / rate / 60)}m" if expected > 0 and rate > 0 else ""
+            logger.info(
+                f"[progress] {r.processed:,} / {expected:,} ({pct})  "
+                f"indexed={r.ok:,}  conflicts={len(r.conflicts):,}  "
+                f"retry={len(r.retry):,}  failed={len(r.failed):,}  rate={rate:.0f} docs/sec{eta}"
+            )
+            next_log[0] += log_every
+
+    opts = {"thread_count": thread_count, "queue_size": queue_size,
+            "chunk_size": batch_size, "max_chunk_bytes": max_chunk_bytes_mb * 1024 * 1024}
     try:
-        for ok, info in helpers.parallel_bulk(
-            es,
-            _gen(),
-            thread_count=thread_count,
-            queue_size=queue_size,
-            chunk_size=batch_size,
-            max_chunk_bytes=max_chunk_bytes_mb * 1024 * 1024,
-            raise_on_error=False,
-        ):
-            if ok:
-                stats["indexed"] += 1
-            else:
-                action_info = info.get("create", info.get("index", info))
-                err = action_info.get("error", {})
-                if err.get("type") == "version_conflict_engine_exception":
-                    if update_duplicates:
-                        doc_id = action_info.get("_id")
-                        if doc_id:
-                            stats["conflicts"].add(doc_id)
-                    else:
-                        stats["skipped"] += 1
-                elif err.get("type") == "es_rejected_execution_exception":
-                    doc_id = action_info.get("_id")
-                    if doc_id:
-                        stats["rejected"].add(doc_id)
-                    else:
-                        stats["failed"] += 1
-                else:
-                    stats["failed"] += 1
-                    logger.warning(f"Failed doc: {info}")
-
-            stats["processed"] += 1
-            if stats["processed"] >= next_log:
-                elapsed = time.time() - t_start
-                rate = stats["processed"] / elapsed if elapsed > 0 else 0
-                pct = f"{100 * stats['processed'] / expected:.1f}%" if expected > 0 else "?%"
-                eta = ""
-                if expected > 0 and rate > 0:
-                    secs_left = (expected - stats["processed"]) / rate
-                    eta = f"  ETA {int(secs_left/60)}m"
-                logger.info(
-                    f"[progress] {stats['processed']:,} / {expected:,} ({pct})  "
-                    f"indexed={stats['indexed']:,}  skipped={stats['skipped'] + len(stats['conflicts']):,}  "
-                    f"rejected={len(stats['rejected']):,}  rate={rate:.0f} docs/sec{eta}"
-                )
-                next_log += log_every
-    except Exception as e:
-        # TransportError(429) or other transport-level errors can escape parallel_bulk
-        # even with raise_on_error=False. Catch here so the thread exits cleanly and
-        # validation detects the shortfall via stats["failed"] > 0.
-        stats["failed"] += 1
-        logger.error(f"parallel_bulk raised unexpectedly (transport-level error): {e}")
+        run_bulk(es, _gen(), opts, progress=_progress, result=res)
+    except BaseException as e:  # noqa: BLE001 — reported and turned into a failed run
+        stats["consumer_error"] = repr(e)
+        logger.exception("ES consumer died")
+    stats["indexed"] += res.ok
+    stats["processed"] += res.processed
+    stats["rejected"] |= res.retry
+    stats["failed"] += len(res.failed)
+    stats["failed_examples"].update(res.failed)
+    if update_duplicates:
+        stats["conflicts"] |= res.conflicts
+    else:
+        stats["skipped"] += len(res.conflicts)
 
 
 # ============================================================
@@ -489,12 +451,14 @@ def validate(es: Elasticsearch, index_name: str, expected: int, stats: Dict,
 
     if append_mode:
         # In append mode prior batches are already in ES; only check that:
-        #   1. indexed + skipped ≥ 99% of expected (skipped = already in index, e.g. on retry)
+        #   1. indexed + already-present (conflicts, merged in Pass 3, or skipped) covers
+        #      every unique doc of this batch
         #   2. ES total is at least as large as this batch
-        accounted = stats["indexed"] + stats.get("skipped", 0)
+        accounted = stats["indexed"] + stats.get("skipped", 0) + len(stats.get("conflicts", ()))
         if accounted < expected and stats["failed"] == 0:
             logger.warning(f"Only {accounted:,} docs accounted for "
-                           f"(indexed={stats['indexed']:,}, skipped={stats.get('skipped',0):,}) "
+                           f"(indexed={stats['indexed']:,}, skipped={stats.get('skipped',0):,}, "
+                           f"conflicts={len(stats.get('conflicts', ())):,}) "
                            f"vs expected {expected:,} with 0 failures")
             ok = False
         if es_count < expected:
@@ -516,8 +480,12 @@ def validate(es: Elasticsearch, index_name: str, expected: int, stats: Dict,
 
     if stats["failed"] > 0:
         fail_rate = stats["failed"] / max(expected, 1)
-        logger.error(f"{stats['failed']:,} documents permanently failed ({fail_rate*100:.4f}%) "
-                     f"— 429-rejected docs are retried in Pass 3 and must not appear here")
+        logger.error(f"{stats['failed']:,} documents permanently failed ({fail_rate*100:.4f}%), e.g. "
+                     + "; ".join(list(stats.get("failed_examples", {}).values())[:5]))
+        ok = False
+
+    for msg in stats.get("problems", []):
+        logger.error(msg)
         ok = False
 
     logger.info("=" * 70)
@@ -679,7 +647,8 @@ def main():
         workers.append(p)
 
     # ---- ES consumer in main thread ----
-    stats: Dict = {"indexed": 0, "failed": 0, "skipped": 0, "conflicts": set(), "rejected": set(), "processed": 0}
+    stats: Dict = {"indexed": 0, "failed": 0, "skipped": 0, "conflicts": set(), "rejected": set(),
+                   "processed": 0, "failed_examples": {}, "problems": []}
     stop_event = threading.Event()
 
     total_start = time.time()
@@ -708,6 +677,13 @@ def main():
             if p.is_alive():
                 still_alive.append(p)
         remaining_workers = still_alive
+        if remaining_workers and not consumer_thread.is_alive():
+            # Workers would block forever on a full doc_queue.
+            logger.error("ES consumer stopped while parse workers were still running")
+            for p in remaining_workers:
+                p.terminate()
+                p.join()
+            break
 
         now = time.time()
         if now - last_rate_log >= rate_interval:
@@ -738,10 +714,27 @@ def main():
     indexing_end = time.time()
     duration = indexing_end - indexing_start
 
-    # Collect parsed counts
-    parsed_total = 0
-    while not result_queue.empty():
-        parsed_total += result_queue.get_nowait()
+    # Collect parse reports (read errors fail the run) and check that every
+    # parsed document was acknowledged by Elasticsearch.
+    reports = []
+    while True:
+        try:
+            reports.append(result_queue.get(timeout=1))
+        except queue.Empty:
+            break
+    parsed_total = sum(r["parsed"] for r in reports)
+    read_errors = [e for r in reports for e in r["errors"]]
+    if read_errors:
+        stats["problems"].append(f"{len(read_errors)} file(s) could not be read completely: "
+                                 + "; ".join(read_errors[:5]))
+    if len(reports) != len(workers) or any(p.exitcode != 0 for p in workers):
+        stats["problems"].append(f"parse workers: {len(reports)} of {len(workers)} reported, "
+                                 f"exit codes {[p.exitcode for p in workers]}")
+    if "consumer_error" in stats:
+        stats["problems"].append(f"ES consumer died: {stats['consumer_error']}")
+    if stats["processed"] != parsed_total:
+        stats["problems"].append(f"{parsed_total:,} documents parsed but "
+                                 f"{stats['processed']:,} acknowledged by Elasticsearch")
 
     logger.info("=" * 70)
     logger.info(f"Pass 1 complete in {duration:.1f}s")
@@ -749,125 +742,60 @@ def main():
     logger.info(f"Indexed:   {stats['indexed']:,}  (new documents)")
     logger.info(f"Conflicts: {len(stats['conflicts']):,}  (SHA256 already in index)")
     logger.info(f"Skipped:   {stats['skipped']:,}  (conflicts silently dropped)")
-    logger.info(f"Rejected:  {len(stats['rejected']):,}  (429-rejected, will retry in Pass 3)")
+    logger.info(f"Retry:     {len(stats['rejected']):,}  (transient errors, retried in Pass 2)")
     logger.info(f"Failed:    {stats['failed']:,}")
     if duration > 0:
         logger.info(f"Rate:      {stats['indexed'] / duration:.0f} docs/sec")
 
-    # ---- Pass 2: scripted update for duplicates (with 429 retry) ----
+    opts = {"thread_count": args.thread_count, "queue_size": args.queue_size,
+            "chunk_size": args.batch_size, "max_chunk_bytes": args.max_chunk_bytes * 1024 * 1024}
+
+    # ---- Pass 2: retry transient failures with backoff. Runs before the
+    # update pass so that a retried create that now finds the document (e.g.
+    # created meanwhile by another dataset) still gets its sources merged. ----
+    if stats["rejected"]:
+        logger.info("=" * 70)
+        r = retry_rounds(
+            stats["rejected"],
+            lambda ids: _iter_retry_create(files, args.index_name, ids, args.chunk_size,
+                                           args.op_type, args.dataset_name, args.max_docs),
+            es, opts, "Pass 2 (retry creates)")
+        stats["indexed"] += r.ok
+        stats["failed"] += len(r.failed)
+        stats["failed_examples"].update(r.failed)
+        if args.update_duplicates:
+            stats["conflicts"] |= r.conflicts
+        else:
+            stats["skipped"] += len(r.conflicts)
+        if r.retry:
+            stats["problems"].append(f"{len(r.retry):,} documents still failing transiently after retries")
+        stats["rejected"] = set()
+
+    # ---- Pass 3: merge sources into documents that already existed ----
     if args.update_duplicates and stats["conflicts"]:
         n_conf = len(stats["conflicts"])
         logger.info("=" * 70)
-        logger.info(f"Pass 2: updating sources[] on {n_conf:,} duplicate documents ...")
-        p2_stats = {"updated": 0, "failed": 0}
-        p2_start = time.time()
-        p2_rejected: set = set()
+        logger.info(f"Pass 3: updating sources[] on {n_conf:,} duplicate documents ...")
+        p3_start = time.time()
 
-        def _run_p2_bulk(conflict_set: set) -> set:
-            """Send update actions for conflict_set; return SHA256s that got 429'd."""
-            rejected_this_round: set = set()
-            for ok, info in helpers.parallel_bulk(
-                es,
-                _iter_conflict_updates(files, args.index_name, conflict_set, args.chunk_size,
-                                       args.dataset_name, max_rows=args.max_docs),
-                thread_count=args.thread_count,
-                queue_size=args.queue_size,
-                chunk_size=args.batch_size,
-                max_chunk_bytes=args.max_chunk_bytes * 1024 * 1024,
-                raise_on_error=False,
-            ):
-                if ok:
-                    p2_stats["updated"] += 1
-                else:
-                    ai = info.get("update", info)
-                    et = ai.get("error", {}).get("type", "")
-                    if et == "es_rejected_execution_exception":
-                        doc_id = ai.get("_id")
-                        if doc_id:
-                            rejected_this_round.add(doc_id)
-                    else:
-                        p2_stats["failed"] += 1
-                        logger.warning(f"Failed conflict update: {info}")
-            return rejected_this_round
+        def updates(ids):
+            return _iter_conflict_updates(files, args.index_name, ids, args.chunk_size,
+                                          args.dataset_name, max_rows=args.max_docs)
 
-        p2_rejected = _run_p2_bulk(stats["conflicts"])
-        p2_max_rounds = 8
-        p2_wait_cap = 60
-        for attempt in range(p2_max_rounds):
-            if not p2_rejected:
-                break
-            wait_secs = min(2 ** attempt, p2_wait_cap)
-            logger.info(f"  Pass 2 round {attempt + 1}: {len(p2_rejected):,} updates still 429'd, "
-                        f"waiting {wait_secs}s...")
-            time.sleep(wait_secs)
-            p2_rejected = _run_p2_bulk(p2_rejected)
-            logger.info(f"  Pass 2 round {attempt + 1}: remaining={len(p2_rejected):,}")
-        if p2_rejected:
-            logger.error(f"Pass 2: {len(p2_rejected):,} conflict updates permanently failed")
-            p2_stats["failed"] += len(p2_rejected)
-
-        p2_dur = time.time() - p2_start
-        logger.info(f"Pass 2 complete in {p2_dur:.1f}s: "
-                    f"{p2_stats['updated']:,} updated, {p2_stats['failed']:,} failed")
-        stats["updated"] = p2_stats["updated"]
-        stats["update_failed"] = p2_stats["failed"]
-
-    # ---- Pass 3: retry 429-rejected docs with exponential backoff ----
-    if stats["rejected"]:
-        max_retry_rounds = 10
-        wait_cap_secs = 60
-        logger.info("=" * 70)
-        logger.info(f"Pass 3: retrying {len(stats['rejected']):,} 429-rejected docs "
-                    f"(up to {max_retry_rounds} rounds, backoff capped at {wait_cap_secs}s)")
-        for attempt in range(max_retry_rounds):
-            if not stats["rejected"]:
-                break
-            n_pending = len(stats["rejected"])
-            wait_secs = min(2 ** attempt, wait_cap_secs)
-            logger.info(f"  Round {attempt + 1}/{max_retry_rounds}: {n_pending:,} docs, "
-                        f"waiting {wait_secs}s...")
-            time.sleep(wait_secs)
-            retry_set = set(stats["rejected"])
-            stats["rejected"] = set()
-            p3_indexed = 0
-            for ok_r, info_r in helpers.parallel_bulk(
-                es,
-                _iter_retry_create(files, args.index_name, retry_set, args.chunk_size,
-                                   args.op_type, args.dataset_name, args.max_docs),
-                thread_count=args.thread_count,
-                queue_size=args.queue_size,
-                chunk_size=args.batch_size,
-                max_chunk_bytes=args.max_chunk_bytes * 1024 * 1024,
-                raise_on_error=False,
-            ):
-                if ok_r:
-                    stats["indexed"] += 1
-                    p3_indexed += 1
-                else:
-                    ai = info_r.get("create", info_r.get("index", info_r))
-                    et = ai.get("error", {}).get("type", "")
-                    if et == "es_rejected_execution_exception":
-                        doc_id = ai.get("_id")
-                        if doc_id:
-                            stats["rejected"].add(doc_id)
-                    elif et == "version_conflict_engine_exception":
-                        stats["skipped"] += 1  # already indexed by another worker
-                    else:
-                        stats["failed"] += 1
-                        logger.warning(f"Permanent failure in Pass 3 retry: {info_r}")
-            logger.info(f"  Round {attempt + 1}: indexed={p3_indexed:,}, "
-                        f"still_rejected={len(stats['rejected']):,}, "
-                        f"failed={stats['failed']:,}")
-            if not stats["rejected"]:
-                logger.info("  All 429-rejected docs successfully retried.")
-                break
-        if stats["rejected"]:
-            n = len(stats["rejected"])
-            logger.error(f"Still {n:,} docs rejected after exhausting retry rounds — "
-                         f"counting as permanent failures")
-            stats["failed"] += n
-            stats["rejected"] = set()
-        logger.info("=" * 70)
+        u = run_bulk(es, updates(stats["conflicts"]), opts)
+        updated, update_failed = u.ok, dict(u.failed)
+        if u.retry:
+            ur = retry_rounds(u.retry, updates, es, opts, "Pass 3 (retry updates)")
+            updated += ur.ok
+            update_failed.update(ur.failed)
+            if ur.retry:
+                stats["problems"].append(f"{len(ur.retry):,} source merges still failing transiently after retries")
+        stats["failed"] += len(update_failed)
+        stats["failed_examples"].update(update_failed)
+        logger.info(f"Pass 3 complete in {time.time() - p3_start:.1f}s: "
+                    f"{updated:,} updates ok (no-ops included), {len(update_failed):,} failed")
+        stats["updated"] = updated
+        stats["update_failed"] = len(update_failed)
 
     # ---- Validate ----
     ok = validate(es, args.index_name, ground_truth, stats,

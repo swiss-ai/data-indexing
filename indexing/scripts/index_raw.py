@@ -14,8 +14,21 @@ This script handles:
   - canaries              — gzipped JSONL files
 
 SHA256(text) is computed at index time and used as ES _id.
-op_type="create" silently skips documents already present — so this script
-can be run in any order and against an index that already contains other datasets.
+
+Passes:
+  1. create every document (op_type="create" never overwrites);
+  2. retry transient failures (HTTP 429/5xx, circuit breakers, timeouts,
+     transport errors) in rounds with backoff;
+  3. for every text that was already in the index, merge this occurrence's
+     source, language, date and dataset label into the existing document
+     (idempotent scripted update; unchanged documents are no-ops).
+
+The script exits 0 only if every document of the chunk is in the index with its
+label. A file that cannot be read completely, a permanent or still-transient
+error, or a mismatch between documents parsed and acknowledged makes it exit 1,
+so index_worker.sh marks the chunk failed. Re-running a chunk is always safe,
+so the script can be run in any order and against an index that already
+contains other datasets.
 
 All output lands in the same global index as FW1+FW-edu+DCLM and FW2.
 
@@ -34,133 +47,26 @@ import hashlib
 import json
 import logging
 import multiprocessing
+import queue
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional, Set
 
 import pyarrow.parquet as pq
-from elasticsearch import Elasticsearch, helpers
+from elasticsearch import Elasticsearch
 
 
 # ============================================================
-# Scripted update for duplicate-document merging (pass 2)
+# Bulk logic (classification, retries, update script) lives in es_bulk.py,
+# shared with index_aggregated.py.
 # ============================================================
 
-_UPDATE_SCRIPT = (
-    "if(ctx._source.sources==null){ctx._source.sources=new ArrayList();}"
-    "for(def ns:params.new_sources){"
-    "  boolean dup=false;"
-    "  for(def es:ctx._source.sources){"
-    "    if(es.dataset==ns.dataset&&es.id==ns.id){dup=true;break;}"
-    "  }"
-    "  if(!dup){ctx._source.sources.add(ns);ctx._source.source_count+=1;}"
-    "}"
-    "if(ctx._source.language==null){ctx._source.language=new ArrayList();}"
-    "for(def l:params.new_langs){if(!ctx._source.language.contains(l)){ctx._source.language.add(l);}}"
-    "if(ctx._source.date==null){ctx._source.date=new ArrayList();}"
-    "for(def d:params.new_dates){if(!ctx._source.date.contains(d)){ctx._source.date.add(d);}}"
-    "if(ctx._source.datasets==null){ctx._source.datasets=new ArrayList();}"
-    "for(def ds:params.new_datasets){if(!ctx._source.datasets.contains(ds)){ctx._source.datasets.add(ds);}}"
-)
-
-
-def _update_action(sha256: str, index_name: str,
-                   new_sources: list, new_langs: list,
-                   new_dates: list, new_datasets: list) -> dict:
-    return {
-        "_op_type":         "update",
-        "_index":           index_name,
-        "_id":              sha256,
-        "retry_on_conflict": 5,
-        "script": {
-            "source": _UPDATE_SCRIPT,
-            "lang":   "painless",
-            "params": {
-                "new_sources":  new_sources,
-                "new_langs":    [l for l in new_langs if l],
-                "new_dates":    [d for d in new_dates if d],
-                "new_datasets": new_datasets,
-            },
-        },
-    }
-
-
-def _iter_conflict_updates_raw(files: List[Path], dataset: str, data_dir: str,
-                                index_name: str, conflicts: set, chunk_size: int,
-                                max_rows: Optional[int] = None):
-    """Re-read files; yield scripted update actions for conflicted SHA256s.
-
-    max_rows must match pass-1 --max-docs so we don't scan beyond what was indexed.
-    """
-    logger = logging.getLogger(__name__)
-    is_jsonl = dataset in JSONL_DATASETS
-    text_key = "document" if dataset == "canaries" else "text"
-    parquet_text_col = "content" if dataset in CONTENT_FIELD_DATASETS else "text"
-    rows_seen = 0
-
-    def _open(p: Path):
-        if p.name.endswith(".gz"):
-            return gzip.open(p, "rt", encoding="utf-8", errors="replace")
-        return open(p, "r", encoding="utf-8", errors="replace")
-
-    for fp in files:
-        if max_rows is not None and rows_seen >= max_rows:
-            break
-        try:
-            if is_jsonl:
-                with _open(fp) as fh:
-                    for line_num, line in enumerate(fh):
-                        if max_rows is not None and rows_seen >= max_rows:
-                            break
-                        line = line.strip()
-                        if not line:
-                            continue
-                        rows_seen += 1
-                        try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(record, dict):
-                            continue
-                        text = record.get(text_key, "")
-                        if not text:
-                            continue
-                        sha = _sha256(text)
-                        if not sha or sha not in conflicts:
-                            continue
-                        meta = extract_metadata_jsonl(dataset, record, str(fp), line_num)
-                        doc = _build_doc(sha, text, meta, dataset, index_name)
-                        src = doc["_source"]
-                        yield _update_action(sha, index_name, src["sources"],
-                                             src["language"], src["date"], src["datasets"])
-            else:
-                pf = pq.ParquetFile(str(fp))
-                for batch in pf.iter_batches(batch_size=chunk_size):
-                    if max_rows is not None and rows_seen >= max_rows:
-                        break
-                    rows = batch.to_pydict()
-                    n = len(rows.get(parquet_text_col, []))
-                    for i in range(n):
-                        if max_rows is not None and rows_seen >= max_rows:
-                            break
-                        rows_seen += 1
-                        text = rows.get(parquet_text_col, [None])[i]
-                        if not text:
-                            continue
-                        sha = _sha256(text)
-                        if not sha or sha not in conflicts:
-                            continue
-                        meta = extract_metadata_parquet(dataset, i, rows, str(fp), data_dir)
-                        doc = _build_doc(sha, text, meta, dataset, index_name)
-                        src = doc["_source"]
-                        yield _update_action(sha, index_name, src["sources"],
-                                             src["language"], src["date"], src["datasets"])
-        except Exception as e:
-            logger.error(f"Error in conflict-update read of {fp}: {e}")
-
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import es_bulk  # noqa: E402
+from es_bulk import BulkResult, retry_rounds, run_bulk, update_action  # noqa: E402
 
 # ============================================================
 # Helpers
@@ -538,58 +444,27 @@ def find_files(data_dir: Path, dataset: str) -> List[Path]:
 
 
 # ============================================================
-# Parse workers
+# Reading documents
 # ============================================================
 
-def _parse_parquet(file_path: Path, dataset: str, data_dir: str,
-                   index_name: str, doc_queue: multiprocessing.Queue,
-                   chunk_size: int, max_docs: Optional[int] = None) -> int:
-    text_col = "content" if dataset in CONTENT_FIELD_DATASETS else "text"
-    count = 0
-    try:
-        pf = pq.ParquetFile(str(file_path))
-        for batch in pf.iter_batches(batch_size=chunk_size):
-            rows = batch.to_pydict()
-            n    = len(rows.get(text_col, []))
-            docs = []
-            for i in range(n):
-                if max_docs is not None and count + len(docs) >= max_docs:
-                    break
-                text = rows.get(text_col, [None])[i]
-                if not text:
-                    continue
-                sha = _sha256(text)
-                if not sha:
-                    continue
-                meta = extract_metadata_parquet(dataset, i, rows, str(file_path), data_dir)
-                docs.append(_build_doc(sha, text, meta, dataset, index_name))
-            if docs:
-                doc_queue.put(docs)
-                count += len(docs)
-            if max_docs is not None and count >= max_docs:
-                break
-    except Exception as e:
-        logging.getLogger(__name__).error(f"Error parsing parquet {file_path}: {e}")
-    return count
+def _open_text(p: Path):
+    if p.name.endswith(".gz"):
+        return gzip.open(p, "rt", encoding="utf-8", errors="replace")
+    return open(p, "r", encoding="utf-8", errors="replace")
 
 
-def _parse_jsonl(file_path: Path, dataset: str, index_name: str,
-                 doc_queue: multiprocessing.Queue, chunk_size: int,
-                 max_docs: Optional[int] = None) -> int:
-    count = 0
-    docs  = []
-    text_key = "document" if dataset == "canaries" else "text"
+def iter_file_docs(fp: Path, dataset: str, data_dir: str, index_name: str,
+                   chunk_size: int) -> Iterator[dict]:
+    """Yield the create action of every document in one file, in file order.
 
-    def _open(p: Path):
-        if p.name.endswith(".gz"):
-            return gzip.open(p, "rt", encoding="utf-8", errors="replace")
-        return open(p, "r", encoding="utf-8", errors="replace")
-
-    try:
-        with _open(file_path) as fh:
+    Read errors propagate. (They used to be caught per file and logged, which
+    silently dropped the rest of the file while the run still succeeded.)
+    Blank, undecodable and non-object JSONL lines are skipped as before.
+    """
+    if dataset in JSONL_DATASETS:
+        text_key = "document" if dataset == "canaries" else "text"
+        with _open_text(fp) as fh:
             for line_num, line in enumerate(fh):
-                if max_docs is not None and count + len(docs) >= max_docs:
-                    break
                 line = line.strip()
                 if not line:
                     continue
@@ -597,163 +472,109 @@ def _parse_jsonl(file_path: Path, dataset: str, index_name: str,
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(record, dict):
+                    continue
                 text = record.get(text_key, "")
                 if not text:
                     continue
-                sha = _sha256(text)
-                if not sha:
+                meta = extract_metadata_jsonl(dataset, record, str(fp), line_num)
+                yield _build_doc(_sha256(text), text, meta, dataset, index_name)
+    else:
+        text_col = "content" if dataset in CONTENT_FIELD_DATASETS else "text"
+        pf = pq.ParquetFile(str(fp))
+        for batch in pf.iter_batches(batch_size=chunk_size):
+            rows = batch.to_pydict()
+            for i, text in enumerate(rows.get(text_col) or []):
+                if not text:
                     continue
-                meta = extract_metadata_jsonl(dataset, record, str(file_path), line_num)
-                docs.append(_build_doc(sha, text, meta, dataset, index_name))
-                if len(docs) >= chunk_size:
-                    doc_queue.put(docs)
-                    count += len(docs)
-                    docs = []
-        if docs:
-            doc_queue.put(docs)
-            count += len(docs)
-    except Exception as e:
-        logging.getLogger(__name__).error(f"Error parsing jsonl {file_path}: {e}")
-    return count
+                meta = extract_metadata_parquet(dataset, i, rows, str(fp), data_dir)
+                yield _build_doc(_sha256(text), text, meta, dataset, index_name)
+
+
+def iter_selected(files: List[Path], dataset: str, data_dir: str, index_name: str,
+                  chunk_size: int, ids: Set[str], op: str) -> Iterator[dict]:
+    """Re-read the files and yield, for every occurrence of a text whose id is
+    in `ids`, either its create action (op="create") or the scripted update
+    that merges the occurrence into the existing document (op="update")."""
+    for fp in files:
+        for doc in iter_file_docs(fp, dataset, data_dir, index_name, chunk_size):
+            if doc["_id"] not in ids:
+                continue
+            if op == "create":
+                yield doc
+            else:
+                src = doc["_source"]
+                yield update_action(doc["_id"], index_name, src["sources"],
+                                    src["language"], src["date"], src["datasets"])
 
 
 def parse_worker(file_list: List[Path], dataset: str, data_dir: str,
                  index_name: str, doc_queue: multiprocessing.Queue,
                  chunk_size: int, result_queue: multiprocessing.Queue,
                  max_docs: Optional[int] = None) -> None:
-    is_jsonl = dataset in JSONL_DATASETS
-    total = 0
+    """Pass 1 producer: push batches of create actions onto doc_queue and report
+    {"parsed": n, "errors": [...]} on result_queue. A file that fails to read
+    is reported (and fails the run); the remaining files are still processed."""
+    total, errors = 0, []
     for fp in file_list:
-        remaining = None if max_docs is None else max(0, max_docs - total)
-        if remaining == 0:
+        if max_docs is not None and total >= max_docs:
             break
-        if is_jsonl:
-            total += _parse_jsonl(fp, dataset, index_name, doc_queue, chunk_size, remaining)
-        else:
-            total += _parse_parquet(fp, dataset, data_dir, index_name, doc_queue, chunk_size, remaining)
-    result_queue.put(total)
-
-
-# ============================================================
-# Pass-3 retry iterator (re-reads files for 429-rejected SHA256s)
-# ============================================================
-
-def _iter_retry_create_raw(
-    files: List[Path], dataset: str, data_dir: str,
-    index_name: str, chunk_size: int, rejected: set,
-):
-    text_col = "content" if dataset in CONTENT_FIELD_DATASETS else "text"
-    text_key = "document" if dataset == "canaries" else "text"
-    is_jsonl  = dataset in JSONL_DATASETS
-    logger    = logging.getLogger(__name__)
-
-    def _open_file(p: Path):
-        if p.name.endswith(".gz"):
-            return gzip.open(p, "rt", encoding="utf-8", errors="replace")
-        return open(p, "r", encoding="utf-8", errors="replace")
-
-    for fp in files:
+        batch: List[dict] = []
         try:
-            if is_jsonl:
-                with _open_file(fp) as fh:
-                    for line_num, line in enumerate(fh):
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(record, dict):
-                            continue
-                        text = record.get(text_key, "")
-                        if not text:
-                            continue
-                        sha = _sha256(text)
-                        if sha and sha in rejected:
-                            meta = extract_metadata_jsonl(dataset, record, str(fp), line_num)
-                            yield _build_doc(sha, text, meta, dataset, index_name)
-            else:
-                pf = pq.ParquetFile(str(fp))
-                for batch in pf.iter_batches(batch_size=chunk_size):
-                    rows = batch.to_pydict()
-                    n = len(rows.get(text_col, []))
-                    for i in range(n):
-                        text = rows.get(text_col, [None])[i]
-                        if not text:
-                            continue
-                        sha = _sha256(text)
-                        if sha and sha in rejected:
-                            meta = extract_metadata_parquet(dataset, i, rows, str(fp), data_dir)
-                            yield _build_doc(sha, text, meta, dataset, index_name)
+            for doc in iter_file_docs(fp, dataset, data_dir, index_name, chunk_size):
+                batch.append(doc)
+                if len(batch) >= chunk_size or (max_docs is not None and total + len(batch) >= max_docs):
+                    doc_queue.put(batch)
+                    total += len(batch)
+                    batch = []
+                    if max_docs is not None and total >= max_docs:
+                        break
         except Exception as e:
-            logger.error(f"Error in retry-create read of {fp}: {e}")
+            errors.append(f"{fp}: {e!r}")
+            logging.getLogger(__name__).error(f"Error reading {fp}: {e!r}")
+        if batch:
+            doc_queue.put(batch)
+            total += len(batch)
+    result_queue.put({"parsed": total, "errors": errors})
 
 
 # ============================================================
-# ES consumer
+# ES consumer (Pass 1)
 # ============================================================
 
 _LOG_EVERY_P1 = 500_000
 
 
-def es_consumer(doc_queue: multiprocessing.Queue, es: Elasticsearch,
-                batch_size: int, max_chunk_bytes_mb: int,
-                thread_count: int, queue_size: int,
-                stats: dict, stop_event: threading.Event,
-                update_duplicates: bool = True,
-                start_time: float = 0.0) -> None:
+def es_consumer(doc_queue: multiprocessing.Queue, es: Elasticsearch, opts: dict,
+                result: BulkResult, stats: dict, stop_event: threading.Event,
+                start_time: float) -> None:
     logger = logging.getLogger(__name__)
-    next_log = _LOG_EVERY_P1
+    next_log = [_LOG_EVERY_P1]
 
     def _gen():
-        while not (stop_event.is_set() and doc_queue.empty()):
+        while True:
             try:
                 batch = doc_queue.get(timeout=1.0)
-                yield from batch
-            except Exception:
+            except queue.Empty:
+                if stop_event.is_set():  # all parse workers have exited
+                    return
                 continue
+            yield from batch
 
-    for ok, info in helpers.parallel_bulk(
-        es,
-        _gen(),
-        thread_count=thread_count,
-        queue_size=queue_size,
-        chunk_size=batch_size,
-        max_chunk_bytes=max_chunk_bytes_mb * 1024 * 1024,
-        raise_on_error=False,
-    ):
-        if ok:
-            stats["indexed"] += 1
-        else:
-            action_info = info.get("create", info)
-            err = action_info.get("error", {})
-            if err.get("type") == "version_conflict_engine_exception":
-                if update_duplicates:
-                    doc_id = action_info.get("_id")
-                    if doc_id:
-                        stats["conflicts"].add(doc_id)
-                else:
-                    stats["skipped"] += 1
-            elif err.get("type") == "es_rejected_execution_exception":
-                doc_id = action_info.get("_id")
-                if doc_id:
-                    stats["rejected"].add(doc_id)
-            else:
-                stats["failed"] += 1
-                logger.warning(f"Failed doc: {info}")
-
-        stats["processed"] += 1
-        if stats["processed"] >= next_log:
-            elapsed = time.time() - start_time if start_time else 1.0
-            rate = stats["processed"] / elapsed if elapsed > 0 else 0
+    def _progress(r: BulkResult):
+        if r.processed >= next_log[0]:
+            elapsed = max(time.time() - start_time, 1e-9)
             logger.info(
-                f"[progress P1] {stats['processed']:,} docs  "
-                f"indexed={stats['indexed']:,}  conflicts={len(stats['conflicts']):,}  "
-                f"rejected={len(stats['rejected']):,}  rate={rate:,.0f} docs/sec"
-            )
-            next_log += _LOG_EVERY_P1
+                f"[progress P1] {r.processed:,} docs  created={r.ok:,}  "
+                f"conflicts={len(r.conflicts):,}  retry={len(r.retry):,}  "
+                f"failed={len(r.failed):,}  rate={r.processed / elapsed:,.0f} docs/sec")
+            next_log[0] += _LOG_EVERY_P1
 
+    try:
+        run_bulk(es, _gen(), opts, progress=_progress, result=result)
+    except BaseException as e:  # noqa: BLE001 — reported and turned into a failed run
+        stats["consumer_error"] = repr(e)
+        logger.exception("ES consumer died")
 
 # ============================================================
 # Main
@@ -887,149 +708,120 @@ def main():
         p.start()
         workers.append(p)
 
-    stats      = {"indexed": 0, "skipped": 0, "failed": 0, "conflicts": set(), "rejected": set(), "processed": 0}
+    opts = {
+        "thread_count": args.thread_count,
+        "queue_size": args.queue_size,
+        "chunk_size": args.batch_size,
+        "max_chunk_bytes": args.max_chunk_bytes * 1024 * 1024,
+    }
+    stats: dict = {}
+    p1 = BulkResult()
     stop_event = threading.Event()
     start_time = time.time()
 
     consumer_thread = threading.Thread(
         target=es_consumer,
-        args=(doc_queue, es, args.batch_size, args.max_chunk_bytes,
-              args.thread_count, args.queue_size, stats, stop_event,
-              args.update_duplicates, start_time),
+        args=(doc_queue, es, opts, p1, stats, stop_event, start_time),
         daemon=True,
     )
     consumer_thread.start()
 
+    # Collect worker reports while they run (a result_queue that is never read
+    # can block a worker's exit), and stop them if the consumer dies, since
+    # they would otherwise block forever on a full doc_queue.
+    reports = []
+    while any(p.is_alive() for p in workers):
+        try:
+            reports.append(result_queue.get(timeout=5))
+        except queue.Empty:
+            pass
+        if not consumer_thread.is_alive():
+            logger.error("ES consumer stopped while parse workers were still running")
+            for p in workers:
+                p.terminate()
+            break
     for p in workers:
         p.join()
     stop_event.set()
     consumer_thread.join()
+    while True:
+        try:
+            reports.append(result_queue.get(timeout=1))
+        except queue.Empty:
+            break
 
-    duration     = time.time() - start_time
-    parsed_total = 0
-    while not result_queue.empty():
-        parsed_total += result_queue.get_nowait()
+    problems: List[str] = []
+    parsed_total = sum(r["parsed"] for r in reports)
+    read_errors = [e for r in reports for e in r["errors"]]
+    if read_errors:
+        problems.append(f"{len(read_errors)} file(s) could not be read completely: "
+                        + "; ".join(read_errors[:5]))
+    if len(reports) != len(workers) or any(p.exitcode != 0 for p in workers):
+        problems.append(f"parse workers: {len(reports)} of {len(workers)} reported, "
+                        f"exit codes {[p.exitcode for p in workers]}")
+    if "consumer_error" in stats:
+        problems.append(f"ES consumer died: {stats['consumer_error']}")
+    if p1.processed != parsed_total:
+        problems.append(f"{parsed_total:,} documents parsed but {p1.processed:,} acknowledged by Elasticsearch")
 
+    duration = time.time() - start_time
     logger.info("=" * 70)
     logger.info(f"Pass 1 complete in {duration:.1f}s")
     logger.info(f"Parsed:    {parsed_total:,}")
-    logger.info(f"Indexed:   {stats['indexed']:,}  (new documents)")
-    logger.info(f"Conflicts: {len(stats['conflicts']):,}  (SHA256 already in index)")
-    logger.info(f"Skipped:   {stats['skipped']:,}  (conflicts silently dropped)")
-    logger.info(f"Failed:    {stats['failed']:,}")
+    logger.info(f"Created:   {p1.ok:,}  (new documents)")
+    logger.info(f"Conflicts: {len(p1.conflicts):,}  (SHA256 already in index)")
+    logger.info(f"Retry:     {len(p1.retry):,}  (transient errors, retried below)")
+    logger.info(f"Failed:    {len(p1.failed):,}  (permanent errors)")
     if duration > 0:
-        logger.info(f"Rate:      {stats['indexed'] / duration:,.0f} docs/sec")
+        logger.info(f"Rate:      {p1.ok / duration:,.0f} docs/sec")
 
-    # ---- Pass 2: scripted update for duplicates ----
-    # Skip entirely when Pass 1 indexed 0 new docs: every conflict is a re-run of
-    # the same source, so all Painless executions would be no-ops (dup=true).
-    # Running Pass 2 in this case saturates ES for nothing (seen with paradocs: 10h
-    # for 73M no-op updates that blocked all other concurrent workers via 429s).
-    if stats["indexed"] == 0 and stats["conflicts"]:
-        logger.info(
-            f"Pass 2: SKIPPED — 0 new docs indexed, all {len(stats['conflicts']):,} conflicts "
-            "are re-runs of the same source (guaranteed no-ops)"
-        )
-    elif args.update_duplicates and stats["conflicts"]:
-        n_conf = len(stats["conflicts"])
-        logger.info("=" * 70)
-        logger.info(f"Pass 2: updating sources[] on {n_conf:,} duplicate documents ...")
-        p2_stats = {"updated": 0, "failed": 0}
-        p2_start = time.time()
-        p2_next_log = 100_000
-        for ok, info in helpers.parallel_bulk(
-            es,
-            _iter_conflict_updates_raw(files, args.dataset, str(data_dir),
-                                       args.index_name, stats["conflicts"], args.chunk_size,
-                                       max_rows=args.max_docs),
-            thread_count=args.thread_count,
-            queue_size=args.queue_size,
-            chunk_size=args.batch_size,
-            max_chunk_bytes=args.max_chunk_bytes * 1024 * 1024,
-            raise_on_error=False,
-        ):
-            if ok:
-                p2_stats["updated"] += 1
-            else:
-                p2_stats["failed"] += 1
-                logger.warning(f"Failed conflict update: {info}")
-            p2_done = p2_stats["updated"] + p2_stats["failed"]
-            if p2_done >= p2_next_log:
-                p2_elapsed = time.time() - p2_start
-                p2_rate = p2_done / p2_elapsed if p2_elapsed > 0 else 0
-                p2_pct = 100 * p2_done / n_conf if n_conf else 0
-                p2_eta = f"  ETA={int((n_conf - p2_done) / p2_rate)}s" if p2_rate > 0 else ""
-                logger.info(
-                    f"[progress P2] {p2_done:,} / {n_conf:,} ({p2_pct:.1f}%)"
-                    f"  updated={p2_stats['updated']:,}  rate={p2_rate:,.0f}/sec{p2_eta}"
-                )
-                p2_next_log += 100_000
-        p2_dur = time.time() - p2_start
-        logger.info(f"Pass 2 complete in {p2_dur:.1f}s: "
-                    f"{p2_stats['updated']:,} updated, {p2_stats['failed']:,} failed")
+    def selected(op):
+        return lambda ids: iter_selected(files, args.dataset, str(data_dir), args.index_name,
+                                         args.chunk_size, ids, op)
 
-    # ---- Pass 3: retry 429-rejected docs ----
-    if stats["rejected"]:
-        n_rej = len(stats["rejected"])
+    conflicts = set(p1.conflicts)
+    failed = dict(p1.failed)
+
+    # ---- Pass 2: retry transient failures (before the update pass, so that a
+    # retried create that now finds the document gets its label merged too) ----
+    if p1.retry:
         logger.info("=" * 70)
-        logger.info(f"Pass 3: retrying {n_rej:,} 429-rejected docs ...")
-        p3_stats: dict = {"indexed": 0, "failed": 0, "still_rejected": set()}
-        p3_start = time.time()
-        p3_next_log = 100_000
-        for ok, info in helpers.parallel_bulk(
-            es,
-            _iter_retry_create_raw(files, args.dataset, str(data_dir),
-                                   args.index_name, args.chunk_size, stats["rejected"]),
-            thread_count=args.thread_count,
-            queue_size=args.queue_size,
-            chunk_size=args.batch_size,
-            max_chunk_bytes=args.max_chunk_bytes * 1024 * 1024,
-            raise_on_error=False,
-        ):
-            if ok:
-                p3_stats["indexed"] += 1
-            else:
-                action_info = info.get("create", info)
-                err = action_info.get("error", {})
-                if err.get("type") == "es_rejected_execution_exception":
-                    doc_id = action_info.get("_id")
-                    if doc_id:
-                        p3_stats["still_rejected"].add(doc_id)
-                elif err.get("type") == "version_conflict_engine_exception":
-                    p3_stats["indexed"] += 1  # already exists, counts as success
-                else:
-                    p3_stats["failed"] += 1
-                    logger.warning(f"Pass 3 failed doc: {info}")
-            p3_done = p3_stats["indexed"] + p3_stats["failed"] + len(p3_stats["still_rejected"])
-            if p3_done >= p3_next_log:
-                p3_elapsed = time.time() - p3_start
-                p3_rate = p3_done / p3_elapsed if p3_elapsed > 0 else 0
-                p3_pct = 100 * p3_done / n_rej if n_rej else 0
-                p3_eta = f"  ETA={int((n_rej - p3_done) / p3_rate)}s" if p3_rate > 0 else ""
-                logger.info(
-                    f"[progress P3] {p3_done:,} / {n_rej:,} ({p3_pct:.1f}%)"
-                    f"  indexed={p3_stats['indexed']:,}  rate={p3_rate:,.0f}/sec{p3_eta}"
-                )
-                p3_next_log += 100_000
-        p3_dur = time.time() - p3_start
-        logger.info(
-            f"Pass 3 complete in {p3_dur:.1f}s: "
-            f"{p3_stats['indexed']:,} indexed, "
-            f"{len(p3_stats['still_rejected']):,} still rejected, "
-            f"{p3_stats['failed']:,} failed"
-        )
-        stats["rejected"] = p3_stats["still_rejected"]
+        r = retry_rounds(p1.retry, selected("create"), es, opts, "Pass 2 (retry creates)")
+        conflicts |= r.conflicts
+        failed.update(r.failed)
+        if r.retry:
+            problems.append(f"{len(r.retry):,} documents still failing transiently after retries")
+
+    # ---- Pass 3: merge every occurrence whose text was already indexed ----
+    # Always runs: the update script is idempotent and reports unchanged
+    # documents as no-ops, so a re-run costs reads, not re-indexing. (Skipping
+    # it when a run created nothing lost labels after a crash before this pass.)
+    if conflicts and args.update_duplicates:
+        logger.info("=" * 70)
+        logger.info(f"Pass 3: merging sources into {len(conflicts):,} existing documents ...")
+        u = run_bulk(es, selected("update")(conflicts), opts)
+        failed.update(u.failed)
+        if u.retry:
+            ur = retry_rounds(u.retry, selected("update"), es, opts, "Pass 3 (retry updates)")
+            failed.update(ur.failed)
+            if ur.retry:
+                problems.append(f"{len(ur.retry):,} source merges still failing transiently after retries")
+        logger.info(f"Pass 3 complete: {u.ok:,} updates sent ok (no-ops included)")
+    elif conflicts:
+        logger.info(f"Skipped:   {len(conflicts):,} conflicts (--no-update-duplicates)")
+
+    if failed:
+        problems.append(f"{len(failed):,} documents failed permanently, e.g. "
+                        + "; ".join(list(failed.values())[:5]))
 
     logger.info("=" * 70)
-
-    if stats["failed"] > 0:
-        logger.warning(f"{stats['failed']} docs had non-retriable indexing errors (bad data) — cannot recover")
-    if stats["rejected"]:
-        logger.error(
-            f"{len(stats['rejected'])} docs still 429-rejected after Pass 3 — "
-            "ES too overloaded; chunk marked failed for retry"
-        )
+    if problems:
+        for msg in problems:
+            logger.error(msg)
+        logger.error("Indexing INCOMPLETE — exiting 1 so the chunk is not marked done. "
+                     "Re-running is safe.")
         sys.exit(1)
+    logger.info("Indexing complete: every document is in the index.")
 
 
 if __name__ == "__main__":
