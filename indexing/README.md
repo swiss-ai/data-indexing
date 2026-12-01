@@ -69,6 +69,8 @@ This submits:
 
 Workers wait for the cluster info file before starting. Submitting again after a cluster timeout is safe — chunks with `.done` markers are skipped automatically.
 
+A chunk gets its `.done` marker only if every one of its documents is in the index with its dataset label. Both indexers (`index_raw.py`, `index_aggregated.py`) share `es_bulk.py`, which retries every transient error (HTTP 408/429/5xx, circuit breakers, unavailable shards, timeouts, connection errors) in rounds with backoff, then merges sources and labels into documents that already existed (an idempotent update; unchanged documents are no-ops). A file that cannot be read completely, an error that persists, or a mismatch between documents parsed and acknowledged makes the indexer exit 1, and the chunk gets a `.failed` marker instead. Re-running a failed chunk is always safe. 
+
 ## 4. Monitor progress
 
 ```bash
