@@ -160,8 +160,8 @@ function bindGlobal() {
   sb.addEventListener("click",   () => doSearch(true));
   cb.addEventListener("click",   () => { si.value = ""; cb.style.display = "none"; S.query = ""; doSearch(true); });
   $("lang-search").addEventListener("input", e => { S.langQ = e.target.value.toLowerCase(); renderLangs(); });
-  $("date-from").addEventListener("change", e => { S.dateFrom = e.target.value; doSearch(true); });
-  $("date-to"  ).addEventListener("change", e => { S.dateTo   = e.target.value; doSearch(true); });
+  $("date-from").addEventListener("change", e => { S.dateFrom = clampDate(e.target); doSearch(true); });
+  $("date-to"  ).addEventListener("change", e => { S.dateTo   = clampDate(e.target); doSearch(true); });
   $("reset-btn").addEventListener("click",  resetFilters);
   $("incl-no-lang").addEventListener("change", e => { S.inclNoLang = e.target.checked; doSearch(true); });
   $("incl-no-date").addEventListener("change", e => { S.inclNoDate = e.target.checked; doSearch(true); });
@@ -493,6 +493,14 @@ function renderResults() {
 // A deduplicated document carries the crawl date of every copy, and the date filter
 // matches it if any one of them is in the window. Show the dates inside the window first,
 // so the date next to the calendar icon is one that matched. Order is otherwise kept.
+// Dates after 2025 in the index are not real crawl dates (StackV2-edu timestamps up to
+// 2036, Institutional Books' 9999-01-01 placeholder), so selection stops at 2025-12-31.
+// The inputs' max attribute limits the picker; a later date typed by hand is set back.
+function clampDate(input) {
+  if (input.value && input.max && input.value > input.max) input.value = input.max;
+  return input.value;
+}
+
 function datesForDisplay(dates) {
   if (!S.dateFrom && !S.dateTo) return dates;
   const inWindow = d => {
