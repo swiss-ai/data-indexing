@@ -490,6 +490,18 @@ function renderResults() {
   el.innerHTML = hits.map(cardHtml).join("");
 }
 
+// A deduplicated document carries the crawl date of every copy, and the date filter
+// matches it if any one of them is in the window. Show the dates inside the window first,
+// so the date next to the calendar icon is one that matched. Order is otherwise kept.
+function datesForDisplay(dates) {
+  if (!S.dateFrom && !S.dateTo) return dates;
+  const inWindow = d => {
+    const day = String(d).slice(0, 10);  // ISO timestamps: compare the YYYY-MM-DD part
+    return (!S.dateFrom || day >= S.dateFrom) && (!S.dateTo || day <= S.dateTo);
+  };
+  return [...dates.filter(inWindow), ...dates.filter(d => !inWindow(d))];
+}
+
 function cardHtml(hit) {
   const exp = S.expanded.has(hit.id);
   const tab = S.activeTab[hit.id] || "text";
@@ -502,7 +514,7 @@ function cardHtml(hit) {
   const meta = [];
   const firstUrl = hit.sources?.find(s => s.url)?.url;
   if (firstUrl) meta.push(`<a href="${esc(firstUrl)}" target="_blank" rel="noopener" title="${esc(firstUrl)}">🔗 ${esc(trimUrl(firstUrl))}</a>`);
-  if (hit.date?.length)     meta.push(`<span>📅 ${esc(hit.date.slice(0,2).join(", "))}</span>`);
+  if (hit.date?.length)     meta.push(`<span>📅 ${esc(datesForDisplay(hit.date).slice(0,2).join(", "))}</span>`);
   if (hit.source_count > 1) meta.push(`<span>🔁 ${hit.source_count} sources</span>`);
 
   const srcCount = hit.sources?.length || 0;
